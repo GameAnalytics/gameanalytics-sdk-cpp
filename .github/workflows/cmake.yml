@@ -18,7 +18,9 @@ on:
 
 jobs:
   cmake_build:
-    runs-on: ${{ matrix.os }}
+    # matrix.os names the artifact (consumers download "ubuntu-latest-clang-Release");
+    # matrix.runner, when set, is the image that actually builds it.
+    runs-on: ${{ matrix.runner || matrix.os }}
 
     strategy:
       # Set fail-fast to false to ensure that feedback is delivered for all matrix combinations. Consider changing this to true when your workflow is stable.
@@ -31,6 +33,13 @@ jobs:
       # windows-latest now floats to Windows Server 2025 / Visual Studio 2026 (MSVC v14.50+).
       # Pin to windows-2022 to guarantee MSVC 2022 (toolset v14.38+), which is what Unreal 5.8
       # requires at minimum and what "cl" builds here need to stay ABI-compatible with.
+      #
+      # The Linux clang build is the library that Unreal and other engines link with their own
+      # cross toolchains, whose sysroots are old (UE 5.2: glibc 2.17 / libc++ 15; UE 5.8:
+      # glibc 2.28). A library built on a newer distro references symbols those sysroots do not
+      # have (__isoc23_strtoll from glibc 2.38, std::__hash_memory from libc++ 19) and fails to
+      # link. Build it on ubuntu-22.04 with clang 14 and libc++ 14, the configuration that
+      # shipped up to 5.3.1. The artifact keeps the "ubuntu-latest" name so downloads do not change.
       matrix:
         os: [ubuntu-latest, windows-2022, macOS-latest]
         build_type: ${{ fromJSON(format('[{0}]', inputs.build_type || '"Debug","Release"')) }}
@@ -45,6 +54,7 @@ jobs:
             c_compiler: gcc
             cpp_compiler: g++
           - os: ubuntu-latest
+            runner: ubuntu-22.04
             c_compiler: clang
             cpp_compiler: clang++
           - os: macOS-latest
@@ -89,11 +99,16 @@ jobs:
       with:
         python-version: '3.x'
 
-    - name: Install libc++ on Ubuntu
+    - name: Install clang 14 and libc++ 14 on Ubuntu
       if: matrix.os == 'ubuntu-latest' && matrix.c_compiler == 'clang'
       run: |
         sudo apt-get update
-        sudo apt-get install -y libc++-dev libc++abi-dev
+        sudo apt-get install -y clang-14 libc++-14-dev libc++abi-14-dev
+        # setup.py invokes "clang" and "clang++"; make sure they are the 14 ones.
+        sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-14 100
+        sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-14 100
+        sudo update-alternatives --set clang /usr/bin/clang-14
+        sudo update-alternatives --set clang++ /usr/bin/clang++-14
 
     - name: Display Clang Info
       if: matrix.os == 'ubuntu-latest' && matrix.c_compiler == 'clang'
@@ -150,6 +165,23 @@ jobs:
           python setup.py --platform ${{ steps.strings.outputs.platform }} --cfg ${{ matrix.build_type }} $SHARED_FLAG $DEPENDENCY_FLAGS --build --test
         fi
         
+    - name: Check the Linux library links against old sysroots
+      # Symbols that only exist in newer glibc / libc++ than the engine cross toolchains ship.
+      # A hit here means the library would fail to link in Unreal with "undefined symbol".
+      if: runner.os == 'Linux' && matrix.c_compiler == 'clang' && matrix.lib_type == 'static'
+      shell: bash
+      run: |
+        lib="${{ steps.strings.outputs.build-output-dir }}/package/libGameAnalytics.a"
+        test -f "$lib" || { echo "::error::$lib not found"; exit 1; }
+        echo "built with: $(strings "$lib" | grep -m1 -oE '(Ubuntu )?clang version [0-9.]+')"
+        bad=$(nm -u "$lib" | awk '{print $2}' | sort -u | grep -E '^(__isoc23_|_ZNSt3__113__hash_memory)' || true)
+        if [ -n "$bad" ]; then
+          echo "::error::libGameAnalytics.a references symbols missing from the Unreal Linux sysroots:"
+          echo "$bad"
+          exit 1
+        fi
+        echo "no glibc 2.38+ or libc++ 19+ symbols referenced"
+
     - name: Upload Build Artifact
       if: ${{ inputs.upload_artifacts && success() }}
       uses: actions/upload-artifact@v7
