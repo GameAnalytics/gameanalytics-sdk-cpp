@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.4.4
+
+### Fixed
+
+- **Linux: clang library links again against engine cross toolchains** — the Linux clang build (`ubuntu-latest-clang`) is built on ubuntu-22.04 with clang 14 and libc++ 14, as it was up to 5.3.1. Builds 5.4.2 and 5.4.3 came from a newer distro and referenced `__isoc23_strtoll` (glibc 2.38) and `std::__hash_memory` (libc++ 19), which are missing from the Unreal Linux sysroots and failed to link. CI now rejects the library if it references such symbols. No library source changes.
+
 ## 5.4.3
 
 ### Fixed
